@@ -1,59 +1,64 @@
 name: Terraform CI
-permissions:
-  contents: read
-  pull-requests: write
 on:
   push:
-    branches: [ master ]
+    branches: [master]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  terraform-check:
+  validate:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: ./
     steps:
       - uses: actions/checkout@v4
-
-      - name: Setup Terraform
-        uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: 1.9.0
+      - run: terraform fmt -check -recursive
+      - run: terraform init -backend=false -input=false
+      - run: terraform validate
 
-      - name: terraform fmt check
-        run: terraform fmt -check -recursive
-
-      - name: terraform init
-        env:
-          ARM_CLIENT_ID: ${{ secrets.ARM_CLIENT_ID }}
-          ARM_CLIENT_SECRET: ${{ secrets.ARM_CLIENT_SECRET }}
-          ARM_TENANT_ID: ${{ secrets.ARM_TENANT_ID }}
-          ARM_SUBSCRIPTION_ID: ${{ secrets.ARM_SUBSCRIPTION_ID }}
-        run: terraform init
-
-      - name: terraform validate
-        run: terraform validate
-
-      - name: terraform plan
-        env:
-          ARM_CLIENT_ID: ${{ secrets.ARM_CLIENT_ID }}
-          ARM_CLIENT_SECRET: ${{ secrets.ARM_CLIENT_SECRET }}
-          ARM_TENANT_ID: ${{ secrets.ARM_TENANT_ID }}
-          ARM_SUBSCRIPTION_ID: ${{ secrets.ARM_SUBSCRIPTION_ID }}
-        run: terraform plan -input=false -no-color -var-file=terraform.tfvars.example > plan.txt
-
-      - name: Post plan to PR
-        if: github.event_name == 'pull_request'
-        uses: actions/github-script@v9
+  plan:
+    needs: validate
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    env:
+      ARM_CLIENT_ID: ${{ secrets.ARM_CLIENT_ID }}
+      ARM_CLIENT_SECRET: ${{ secrets.ARM_CLIENT_SECRET }}
+      ARM_TENANT_ID: ${{ secrets.ARM_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.ARM_SUBSCRIPTION_ID }}
+      STATE_RG: ${{ vars.TF_STATE_RESOURCE_GROUP }}
+      STATE_STORAGE: ${{ vars.TF_STATE_STORAGE_ACCOUNT }}
+      STATE_CONTAINER: ${{ vars.TF_STATE_CONTAINER }}
+      STATE_KEY: ${{ vars.TF_STATE_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
         with:
-          script: |
-            const fs = require('fs')
-            const plan = fs.readFileSync('plan.txt', 'utf8')
-            const output = `### 📋 Terraform Plan\n\`\`\`diff\n${plan}\n\`\`\``
-            github.rest.issues.createComment({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body: output
-            })
+          terraform_version: 1.9.0
+      - name: Initialize configured remote backend
+        shell: bash
+        run: |
+          set -eu
+          : "${STATE_RG:?Configure TF_STATE_RESOURCE_GROUP}"
+          : "${STATE_STORAGE:?Configure TF_STATE_STORAGE_ACCOUNT}"
+          : "${STATE_CONTAINER:?Configure TF_STATE_CONTAINER}"
+          : "${STATE_KEY:?Configure TF_STATE_KEY}"
+          terraform init -input=false \
+            -backend-config="resource_group_name=$STATE_RG" \
+            -backend-config="storage_account_name=$STATE_STORAGE" \
+            -backend-config="container_name=$STATE_CONTAINER" \
+            -backend-config="key=$STATE_KEY" > "$RUNNER_TEMP/tf-init.log" 2>&1 || {
+              echo "::error::Backend initialization failed; verify the configured backend and Azure permissions."
+              exit 1
+            }
+      - name: Plan without exposing resource details
+        shell: bash
+        run: |
+          terraform plan -input=false -no-color -var-file=terraform.tfvars.example > "$RUNNER_TEMP/tf-plan.log" 2>&1 || {
+            echo "::error::Terraform plan failed; reproduce locally with authorized credentials."
+            exit 1
+          }
+          echo "Terraform plan succeeded. Detailed plan is not published to this public repository."
